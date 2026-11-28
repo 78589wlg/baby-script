@@ -13,8 +13,11 @@ X.HttpService = game:GetService("HttpService")
 X.Players = game:GetService("Players")
 X.Workspace = game:GetService("Workspace") 
 
-if not isfolder("VoltaraBuildStorage") then
-    makefolder("VoltaraBuildStorage")
+local FS_OK = (type(isfolder) == "function" and type(makefolder) == "function"
+    and type(readfile) == "function" and type(listfiles) == "function" and type(isfile) == "function")
+
+if FS_OK and not isfolder("VoltaraBuildStorage") then
+    pcall(function() makefolder("VoltaraBuildStorage") end)
     workspace.CheckCodeFunction:InvokeServer("=D")
     workspace.CheckCodeFunction:InvokeServer("=p")
     workspace.CheckCodeFunction:InvokeServer("hi")
@@ -1316,7 +1319,11 @@ function X.Decode(json, scale)
     return decoded
 end
 
-function X.Convert(filename)
+function X.Convert(filename, contentOverride)
+    if contentOverride and #contentOverride > 0 then
+        -- 直接使用粘贴进来的内容，不需要读文件
+        return X.ConvertContent(contentOverride)
+    end
     if not filename or filename == "" then
         warn("No filename provided")
         return nil
@@ -1386,6 +1393,47 @@ function X.Convert(filename)
     else
         return nil
     end
+end
+
+-- 斜杠方块码直接转 JSON（粘贴导入用）：pos:rot:color:size:方块名/...
+function X.ConvertContent(content)
+    if type(content) ~= "string" or content == "" then
+        return nil
+    end
+    local converted = {}
+    local blocksConverted = 0
+    for _, entry in next, string_split(content, "/"), nil do
+        if entry and entry ~= "" then
+            local parts = string_split(entry, ":")
+            if #parts == 5 and workspaceFind(BuildingParts, parts[5]) then
+                if not converted[parts[5]] then
+                    converted[parts[5]] = {}
+                end
+                local posSuccess, rotSuccess = pcall(function()
+                    local relativeCFrame = CFrameToObjectSpace(X.CFrame_new(0, -17.9999924, 0),
+                        X.CFrame_new(X.Raw(parts[1])) * X.AnglesString(parts[2]))
+                    local blockInfo = {
+                        Color = parts[3] ~= "-" and parts[3] or nil,
+                        Size = parts[4] ~= "-" and parts[4] or nil,
+                        Position = X.String(relativeCFrame.p),
+                        Rotation = X.GetStringAngles(relativeCFrame)
+                    }
+                    X.table_insert(converted[parts[5]], blockInfo)
+                end)
+                if posSuccess and rotSuccess then
+                    blocksConverted = blocksConverted + 1
+                end
+            end
+        end
+    end
+    if blocksConverted == 0 then
+        return nil
+    end
+    local ok, result = pcall(function()
+        return X.HttpService:JSONEncode(converted)
+    end)
+    if ok then return result end
+    return nil
 end
 
 local function unbindAllWithAllControllers()
@@ -2983,6 +3031,39 @@ function X.LoadFile(filename, scale, teamName)
     X.LoadBlocks(blocks, teamName, keybinds, connections)
 end
 
+-- 粘贴导入：支持 LZ4B:/LZ4:/明文 JSON/斜杠方块码
+function X.LoadCode(code, teamName)
+    if type(code) ~= "string" then code = tostring(code or "") end
+    code = code:gsub("^%s+", ""):gsub("%s+$", "")
+    if code == "" then
+        X.SetStatus("请先粘贴船码")
+        return false
+    end
+    local content
+    if string.find(code, "/", 1, true) and not string.find(code, "{", 1, true) then
+        content = X.ConvertContent(code)
+        if not content then
+            X.SetStatus("方块码格式无法解析")
+            return false
+        end
+    else
+        content = X.SafeDecompress(code)
+    end
+    local decodedRaw = nil
+    pcall(function()
+        decodedRaw = X.HttpService:JSONDecode(content)
+    end)
+    local blocks = X.Decode(content, 1)
+    local keybinds = (decodedRaw and decodedRaw.Keybinds) or nil
+    local connections = (decodedRaw and decodedRaw.BlockConnections) or nil
+    if not blocks or not next(blocks) then
+        X.SetStatus("船码里没有可用的方块")
+        return false
+    end
+    X.LoadBlocks(blocks, teamName, keybinds, connections)
+    return true
+end
+
 function X.PreviewFile(filename, scale, teamName)
     local content = X.ResolveFileContent(filename)
     if not content then return end
@@ -4504,6 +4585,33 @@ builderFolder.new("button", {
     X.LoadFile(selectedFile, sizePercent or 1)
 end)
 builderFolder.open()
+
+local importFolder = mainTab.new("folder", {
+    text = "导入船码",
+})
+importFolder.new("label", {
+    text = "把外部船码直接粘贴进来，不用放文件。支持：本脚本导出的 LZ4B:/LZ4: 码、明文 JSON、别人的斜杠方块码（位置:旋转:颜色:大小:方块名/...）",
+})
+local pasteCode = ""
+importFolder.new("input", {
+    text = "粘贴船码",
+    placeholder = "把船码粘贴到这里再点下面加载",
+}).event:Connect(function(text)
+    pasteCode = text or ""
+end)
+importFolder.new("button", {
+    text = "加载粘贴的船码",
+}).event:Connect(function()
+    if not pasteCode or pasteCode == "" then
+        X.SetStatus("请先粘贴船码")
+        return
+    end
+    local okRun = X.LoadCode(pasteCode)
+    if okRun then
+        pasteCode = ""
+    end
+end)
+importFolder.open()
 
 
 
