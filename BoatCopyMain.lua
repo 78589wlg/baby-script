@@ -4509,6 +4509,88 @@ settingsFolder.new("switch", {
     X.Config.safeMode = state
 end)
 
+do
+-- ---------- 防自动解锚守护 ----------
+-- 方块放下来之后游戏会自动解锚的话，这里会立刻把它锚回去；开关关掉后不再干预
+X.AnchorGuard = { on = true }
+local gConns, gWatched, gZone = {}, {}, nil
+
+local function guardRF()
+    local ok, rf = pcall(function()
+        local pt = (player.Character and player.Character:FindFirstChild("PropertiesTool"))
+            or (player.Backpack and player.Backpack:FindFirstChild("PropertiesTool"))
+        return pt and pt:FindFirstChild("SetPropertieRF") or nil
+    end)
+    if ok then return rf end
+    return nil
+end
+
+local function anchorBack(part)
+    task.spawn(function()
+        local rf = guardRF()
+        if not rf or not part.Parent then return end
+        pcall(rf.InvokeServer, rf, "Anchored", {part}, true)
+        task.wait(0.35)
+        if part.Parent and not part.Anchored then
+            pcall(rf.InvokeServer, rf, "Anchored", {part}, true)
+        end
+    end)
+end
+
+local function guardWatch(part)
+    if gWatched[part] then return end
+    gWatched[part] = true
+    local c = part:GetPropertyChangedSignal("Anchored"):Connect(function()
+        if X.AnchorGuard.on and part.Parent and not part.Anchored then
+            anchorBack(part)
+        end
+    end)
+    gConns[#gConns + 1] = c
+end
+
+local function guardWatchModel(model)
+    local pp = model:IsA("Model") and model:FindFirstChild("PPart")
+    if pp then guardWatch(pp) end
+end
+
+task.spawn(function()
+    while true do
+        pcall(function()
+            if X.AnchorGuard.on then
+                local zone = X.GetPlot()
+                if zone and zone ~= gZone then
+                    for _, c in ipairs(gConns) do pcall(function() c:Disconnect() end) end
+                    gConns = {}
+                    gWatched = {}
+                    gZone = zone
+                    for _, d in ipairs(zone:GetDescendants()) do
+                        if d:IsA("Model") then guardWatchModel(d) end
+                    end
+                    gConns[#gConns + 1] = zone.DescendantAdded:Connect(function(d)
+                        if X.AnchorGuard.on then
+                            if d:IsA("Model") then
+                                task.defer(guardWatchModel, d)
+                            elseif d:IsA("BasePart") and d.Name == "PPart" and d.Parent then
+                                guardWatch(d)
+                            end
+                        end
+                    end)
+                end
+            end
+        end)
+        task.wait(2)
+    end
+end)
+
+local anchorGuardSwitch = settingsFolder.new("switch", {
+    text = "保持锚定（防自动解锚）",
+})
+anchorGuardSwitch.on = true
+anchorGuardSwitch.event:Connect(function(state)
+    X.AnchorGuard.on = state
+end)
+end
+
 local speedDropdown = settingsFolder.new("dropdown", {
     text = "速度",
 })
