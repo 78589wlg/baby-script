@@ -20,6 +20,58 @@ local KEY_LIST = { "Q","W","E","R","T","F","G","Z","X","C","V","B",
 local connections = {}
 local stopped = false
 
+local HttpService = game:GetService("HttpService")
+
+-- ---------- 自定义快捷按钮（持久化） ----------
+local FS_OK = (type(writefile) == "function" and type(readfile) == "function")
+local SAVE_FILE = "BoatBindButtons.json"
+local customBtns = {}
+
+local function loadCustom()
+    if not FS_OK then return end
+    local ok, data = pcall(function()
+        return HttpService:JSONDecode(readfile(SAVE_FILE))
+    end)
+    if ok and type(data) == "table" then customBtns = data end
+end
+
+local function saveCustom()
+    if not FS_OK then return end
+    pcall(function()
+        writefile(SAVE_FILE, HttpService:JSONEncode(customBtns))
+    end)
+end
+
+-- ---------- 模拟按键 ----------
+local VIM = nil
+do
+    local ok, s = pcall(game.GetService, game, "VirtualInputManager")
+    if ok and s then VIM = s end
+end
+
+local function pressKey(keyName)
+    local kc
+    pcall(function() kc = Enum.KeyCode[keyName] end)
+    if not kc then return false end
+    if VIM then
+        local ok = pcall(function()
+            VIM:SendKeyEvent(true, kc, false, game)
+        end)
+        if ok then
+            task.delay(0.12, function()
+                pcall(function() VIM:SendKeyEvent(false, kc, false, game) end)
+            end)
+            return true
+        end
+    end
+    if type(keypress) == "function" and type(keyrelease) == "function" then
+        pcall(keypress, kc)
+        task.delay(0.12, function() pcall(keyrelease, kc) end)
+        return true
+    end
+    return false
+end
+
 -- ---------- 绑定工具 / RF ----------
 local function getTool()
     local bp = LP:FindFirstChild("Backpack")
@@ -116,7 +168,7 @@ do
     if not ok then sg.Parent = LP:WaitForChild("PlayerGui") end
 end
 
-local PW, PH = 400, 570
+local PW, PH = 400, 676
 local uiScale = Instance.new("UIScale")
 uiScale.Parent = sg
 
@@ -253,7 +305,7 @@ do
     g.Parent = keyFrame
 end
 
-local footY = 482
+local footY = 612
 local bindBtn = Instance.new("TextButton")
 bindBtn.Size = UDim2.new(0.3, -12, 0, 44)
 bindBtn.Position = UDim2.new(0, 16, 0, footY)
@@ -360,6 +412,122 @@ do
     end
 end
 
+-- ---------- ④ 自定义快捷按钮 ----------
+local quickLabel = mkLabel(478, "④ 自定义快捷按钮（选好按键后点「添加按钮」）")
+
+local quickRow = Instance.new("ScrollingFrame")
+quickRow.Size = UDim2.new(1, -32, 0, 56)
+quickRow.Position = UDim2.new(0, 16, 0, 500)
+quickRow.BackgroundColor3 = Color3.fromRGB(16, 18, 20)
+quickRow.BorderSizePixel = 0
+quickRow.ScrollBarThickness = 4
+quickRow.CanvasSize = UDim2.new(0, 0, 0, 0)
+quickRow.Parent = panel
+do
+    local l = Instance.new("UIListLayout")
+    l.FillDirection = Enum.FillDirection.Horizontal
+    l.Padding = UDim.new(0, 4)
+    l.SortOrder = Enum.SortOrder.LayoutOrder
+    l.Parent = quickRow
+end
+
+local nameInput = Instance.new("TextBox")
+nameInput.Size = UDim2.new(0.42, -12, 0, 36)
+nameInput.Position = UDim2.new(0, 16, 0, 564)
+nameInput.PlaceholderText = "按钮名字（可空）"
+nameInput.Text = ""
+nameInput.TextColor3 = Color3.new(1, 1, 1)
+nameInput.TextSize = 14
+nameInput.Font = Enum.Font.Gotham
+nameInput.BackgroundColor3 = Color3.fromRGB(16, 18, 20)
+nameInput.BorderSizePixel = 0
+nameInput.ClearTextOnFocus = false
+nameInput.Parent = panel
+
+local addBtn = Instance.new("TextButton")
+addBtn.Size = UDim2.new(0.29, -12, 0, 36)
+addBtn.Position = UDim2.new(0.42, 0, 0, 564)
+addBtn.Text = "添加按钮"
+addBtn.TextColor3 = Color3.new(1, 1, 1)
+addBtn.TextSize = 14
+addBtn.Font = Enum.Font.GothamBold
+addBtn.BackgroundColor3 = Color3.fromRGB(46, 140, 80)
+addBtn.BorderSizePixel = 0
+addBtn.Parent = panel
+
+local delModeBtn = Instance.new("TextButton")
+delModeBtn.Size = UDim2.new(0.29, -12, 0, 36)
+delModeBtn.Position = UDim2.new(0.71, 0, 0, 564)
+delModeBtn.Text = "删除按钮"
+delModeBtn.TextColor3 = Color3.fromRGB(235, 160, 120)
+delModeBtn.TextSize = 14
+delModeBtn.Font = Enum.Font.GothamBold
+delModeBtn.BackgroundColor3 = Color3.fromRGB(16, 18, 20)
+delModeBtn.BorderSizePixel = 0
+delModeBtn.Parent = panel
+
+local deleteMode = false
+loadCustom()
+
+local function renderQuick()
+    for _, c in ipairs(quickRow:GetChildren()) do
+        if c:IsA("TextButton") then c:Destroy() end
+    end
+    for i, item in ipairs(customBtns) do
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(84, 48)
+        b.Text = tostring(item.name) .. "\n[" .. tostring(item.key) .. "]"
+        b.TextColor3 = Color3.fromRGB(235, 235, 235)
+        b.TextSize = 13
+        b.Font = Enum.Font.GothamBold
+        b.BackgroundColor3 = deleteMode and Color3.fromRGB(150, 60, 60) or Color3.fromRGB(34, 38, 43)
+        b.BorderSizePixel = 0
+        b.LayoutOrder = i
+        b.Parent = quickRow
+        local idx = i
+        b.MouseButton1Click:Connect(function()
+            if deleteMode then
+                table.remove(customBtns, idx)
+                saveCustom()
+                renderQuick()
+                setStatus("已删除按钮：" .. tostring(item.name), true)
+            else
+                local okk = pressKey(item.key)
+                if okk then
+                    setStatus("已按键 [" .. tostring(item.key) .. "]（按钮：" .. tostring(item.name) .. "）", true)
+                else
+                    setStatus("模拟按键失败：执行器不支持 VirtualInputManager", false)
+                end
+            end
+        end)
+    end
+    quickRow.CanvasSize = UDim2.new(0, math.max(#customBtns * 88, 0), 0, 0)
+end
+
+addBtn.MouseButton1Click:Connect(function()
+    if not selKey then
+        setStatus("先在 ③ 里选一个按键，再点「添加按钮」", false)
+        return
+    end
+    local name = nameInput.Text ~= "" and nameInput.Text or selKey
+    table.insert(customBtns, { name = name, key = selKey })
+    saveCustom()
+    renderQuick()
+    setStatus("已添加按钮「" .. name .. "」[" .. selKey .. "]，点它就等于按这个键", true)
+    nameInput.Text = ""
+end)
+
+delModeBtn.MouseButton1Click:Connect(function()
+    deleteMode = not deleteMode
+    delModeBtn.Text = deleteMode and "完成删除" or "删除按钮"
+    delModeBtn.BackgroundColor3 = deleteMode and Color3.fromRGB(150, 60, 60) or Color3.fromRGB(16, 18, 20)
+    delModeBtn.TextColor3 = deleteMode and Color3.new(1, 1, 1) or Color3.fromRGB(235, 160, 120)
+    renderQuick()
+    if deleteMode then
+        setStatus("删除模式：点红色的按钮就删掉它，删完点「完成删除」", false)
+    end
+end)
+
 local function scan()
     local binds = collectBinds()
     local ctrls = collectControllers()
@@ -453,4 +621,5 @@ task.spawn(function()
     setStatus(tostring(msg), tool ~= nil)
     task.wait(0.3)
     scan()
+    renderQuick()
 end)
