@@ -9,6 +9,7 @@ local Players = game:GetService("Players")
 local CollectionService = game:GetService("CollectionService")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 local LP = Players.LocalPlayer
 
 if type(_G.BoatBindStop) == "function" then pcall(_G.BoatBindStop) end
@@ -121,8 +122,8 @@ uiScale.Parent = sg
 
 local panel = Instance.new("Frame")
 panel.Name = "Panel"
-panel.AnchorPoint = Vector2.new(0.5, 0.5)
-panel.Position = UDim2.new(0.5, 0, 0.5, 0)
+panel.AnchorPoint = Vector2.new(1, 0)
+panel.Position = UDim2.new(1, -10, 0, 10)
 panel.Size = UDim2.fromOffset(PW, PH)
 panel.BackgroundColor3 = Color3.fromRGB(24, 26, 29)
 panel.BorderSizePixel = 0
@@ -149,6 +150,36 @@ title.Font = Enum.Font.GothamBold
 title.TextXAlignment = Enum.TextXAlignment.Left
 title.Text = "自定义按键绑定 · 手机版"
 title.Parent = panel
+
+-- ---------- 拖动（按住标题栏拖动，手机/电脑都行） ----------
+do
+    local dragging = false
+    local dragStart, startPos = nil, nil
+    local function isPress(input)
+        local t = input.UserInputType
+        return t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch
+    end
+    title.InputBegan:Connect(function(input)
+        if isPress(input) then
+            dragging = true
+            dragStart = input.Position
+            startPos = panel.Position
+        end
+    end)
+    connections[#connections + 1] = UserInputService.InputEnded:Connect(function(input)
+        if isPress(input) then dragging = false end
+    end)
+    connections[#connections + 1] = UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        local t = input.UserInputType
+        if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
+        local scale = (uiScale.Scale and uiScale.Scale > 0) and uiScale.Scale or 1
+        local dx = (input.Position.X - dragStart.X) / scale
+        local dy = (input.Position.Y - dragStart.Y) / scale
+        panel.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + dx,
+            startPos.Y.Scale, startPos.Y.Offset + dy)
+    end)
+end
 
 local closeBtn = Instance.new("TextButton")
 closeBtn.Size = UDim2.fromOffset(34, 34)
