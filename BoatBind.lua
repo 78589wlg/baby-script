@@ -383,10 +383,18 @@ end
 local function keyNumber(name)
     local ok, num = pcall(function()
         local kc = Enum.KeyCode[name]
-        return kc and kc.Number or nil
+        if not kc then return nil end
+        -- Roblox 枚举项的数字值是 .Value（老执行器兼容 .Number）
+        if kc.Value ~= nil then return kc.Value end
+        return kc.Number
     end)
     if ok and num then return num end
-    return nil
+    -- 兜底：内置键码表（与 PC 端 KeyCode 一致）
+    local FALLBACK = { Q = 81, W = 87, E = 69, R = 82, T = 84, F = 70, G = 71,
+        Z = 90, X = 88, C = 67, V = 86, B = 66,
+        One = 49, Two = 50, Three = 51, Four = 52, Five = 53,
+        Six = 54, Seven = 55, Eight = 56, Nine = 57, Zero = 48 }
+    return FALLBACK[name]
 end
 
 local function doBind(unbind)
