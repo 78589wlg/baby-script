@@ -1,9 +1,11 @@
 -- ============================================
--- 造船寻宝 · 手机版自定义按键绑定   BoatBind v1
+-- 造船寻宝 · 手机版自定义按键绑定   BoatBind v5
 -- PC 端的绑定工具（点方块→点座位→按键盘）手机没有
 -- 本脚本召唤出功能一样的绑定面板：点按钮选键，不用键盘
 -- 原理与 PC 端完全相同：调用游戏 BindTool 的 RF 完成绑定
--- 关闭：右上角 ×
+-- v5：① 快捷按钮改成屏幕悬浮圆形按钮（可拖动/隐藏/调大小）
+--     ② 修复「拿上扳手就不能绑定」：深度扫描工具 + 缓存 RF + 多 RF 逐个尝试
+-- 关闭面板：右上角 ×（悬浮按钮不会关掉，可用面板里的「隐藏」）
 -- ============================================
 local Players = game:GetService("Players")
 local CollectionService = game:GetService("CollectionService")
@@ -22,23 +24,39 @@ local stopped = false
 
 local HttpService = game:GetService("HttpService")
 
--- ---------- 自定义快捷按钮（持久化） ----------
+-- ---------- 自定义悬浮按钮（持久化） ----------
 local FS_OK = (type(writefile) == "function" and type(readfile) == "function")
 local SAVE_FILE = "BoatBindButtons.json"
 local customBtns = {}
+local BTN_SIZE = 58
+local floatX, floatY, floatOffX, floatOffY = 0.94, 0.38, 0, 0
 
 local function loadCustom()
     if not FS_OK then return end
-    local ok, data = pcall(function()
-        return HttpService:JSONDecode(readfile(SAVE_FILE))
-    end)
-    if ok and type(data) == "table" then customBtns = data end
+    local ok, data = pcall(function() return HttpService:JSONDecode(readfile(SAVE_FILE)) end)
+    if not ok or type(data) ~= "table" then return end
+    if data.buttons then
+        customBtns = data.buttons
+        BTN_SIZE = tonumber(data.size) or 58
+        if data.float then
+            floatX = tonumber(data.float.x) or floatX
+            floatY = tonumber(data.float.y) or floatY
+            floatOffX = tonumber(data.float.ox) or floatOffX
+            floatOffY = tonumber(data.float.oy) or floatOffY
+        end
+    elseif #data > 0 then
+        customBtns = data -- 兼容旧格式（纯数组）
+    end
 end
 
 local function saveCustom()
     if not FS_OK then return end
     pcall(function()
-        writefile(SAVE_FILE, HttpService:JSONEncode(customBtns))
+        writefile(SAVE_FILE, HttpService:JSONEncode({
+            buttons = customBtns,
+            size = BTN_SIZE,
+            float = { x = floatX, y = floatY, ox = floatOffX, oy = floatOffY },
+        }))
     end)
 end
 
@@ -54,9 +72,7 @@ local function pressKey(keyName)
     pcall(function() kc = Enum.KeyCode[keyName] end)
     if not kc then return false end
     if VIM then
-        local ok = pcall(function()
-            VIM:SendKeyEvent(true, kc, false, game)
-        end)
+        local ok = pcall(function() VIM:SendKeyEvent(true, kc, false, game) end)
         if ok then
             task.delay(0.12, function()
                 pcall(function() VIM:SendKeyEvent(false, kc, false, game) end)
@@ -72,45 +88,105 @@ local function pressKey(keyName)
     return false
 end
 
--- ---------- 绑定工具 / RF ----------
-local function getTool()
-    local bp = LP:FindFirstChild("Backpack")
-    local char = LP.Character
-    return (bp and bp:FindFirstChild("BindTool")) or (char and char:FindFirstChild("BindTool"))
+-- ---------- 绑定工具 / RF（修复拿上扳手失效） ----------
+local cachedRF, cachedTool = nil, nil
+
+local function kidsOf(inst)
+    local ok, list = pcall(function() return inst:GetChildren() end)
+    if ok then return list end
+    return {}
 end
 
-local function deepFindTool(root)
-    local stack = { root }
-    while #stack > 0 do
-        local cur = table.remove(stack)
-        local ok, kids = pcall(function() return cur:GetChildren() end)
-        if ok then
-            for _, d in ipairs(kids) do
-                if d:IsA("Tool") and d.Name:lower():find("bind") then return d end
-                if d:IsA("Folder") or d:IsA("Configuration") then table.insert(stack, d) end
-            end
+local function collectTools()
+    local list, seen = {}, {}
+    local function add(t)
+        local ok, isTool = pcall(function() return t:IsA("Tool") end)
+        if ok and isTool and not seen[t] then seen[t] = true; list[#list + 1] = t end
+    end
+    -- 背包（没拿扳手时）
+    local bp = LP:FindFirstChild("Backpack")
+    if bp then for _, c in ipairs(kidsOf(bp)) do add(c) end end
+    -- 角色（拿在手上时）
+    local char = LP.Character
+    if char then for _, c in ipairs(kidsOf(char)) do add(c) end end
+    -- 从游戏文件里深度找
+    local function deep(root, depth)
+        if depth > 6 or not root then return end
+        for _, d in ipairs(kidsOf(root)) do
+            add(d)
+            local ok, cont = pcall(function()
+                return d:IsA("Folder") or d:IsA("Configuration") or d:IsA("Model")
+            end)
+            if ok and cont then deep(d, depth + 1) end
         end
     end
-    return nil
+    deep(ReplicatedStorage, 0)
+    return list
 end
 
-local function ensureTool()
-    local t = getTool()
-    if t then return t, "绑定工具已就绪（背包里找到了）" end
-    local src = deepFindTool(ReplicatedStorage)
-    if src then
-        local ok = pcall(function()
-            local bp = LP:FindFirstChild("Backpack") or LP:WaitForChild("Backpack", 5)
-            local clone = src:Clone()
-            clone.Parent = bp
-        end)
-        if ok then return getTool(), "已从游戏文件召唤绑定工具" end
+local function findRF(tool)
+    if not tool then return nil end
+    local direct = tool:FindFirstChild("RF") or tool:FindFirstChild("RF2")
+    if direct then return direct end
+    local found
+    local function scan(root, depth)
+        if depth > 5 or found then return end
+        for _, d in ipairs(kidsOf(root)) do
+            local ok, isRF = pcall(function() return d:IsA("RemoteFunction") end)
+            if ok and isRF then
+                local n = d.Name:lower()
+                if n:find("rf") or n:find("bind") or n:find("remote") then
+                    found = d
+                    return
+                end
+                found = found or d
+            end
+            scan(d, depth + 1)
+            if found then return end
+        end
     end
-    return nil, "警告：没找到绑定工具，绑定可能无效（先试试扫描）"
+    scan(tool, 0)
+    return found
 end
 
-local function getRF(tool)
-    return tool and (tool:FindFirstChild("RF") or tool:FindFirstChild("RF2"))
+local function collectRFs()
+    local rfs, seen = {}, {}
+    local tools = collectTools()
+    -- 名字含 bind / wrench 的优先
+    local ordered = {}
+    for _, t in ipairs(tools) do
+        local ok, n = pcall(function() return t.Name:lower() end)
+        if ok and (n:find("bind") or n:find("wrench") or n:find("扳手")) then
+            ordered[#ordered + 1] = t
+        end
+    end
+    for _, t in ipairs(tools) do
+        local dup = false
+        for _, x in ipairs(ordered) do if x == t then dup = true end end
+        if not dup then ordered[#ordered + 1] = t end
+    end
+    for _, t in ipairs(ordered) do
+        local rf = findRF(t)
+        if rf and not seen[rf] then seen[rf] = true; rfs[#rfs + 1] = rf end
+    end
+    return rfs
+end
+
+local function ensureRF()
+    -- 缓存的有效就直接用（拿上扳手后实例移动也不会失效）
+    if cachedRF then
+        local ok, alive = pcall(function()
+            return cachedRF.Parent ~= nil and cachedTool ~= nil and cachedTool.Parent ~= nil
+        end)
+        if ok and alive then return cachedRF end
+        cachedRF, cachedTool = nil, nil
+    end
+    local rfs = collectRFs()
+    if #rfs > 0 then
+        cachedRF = rfs[1]
+        return cachedRF
+    end
+    return nil
 end
 
 -- ---------- 方块扫描 ----------
@@ -158,7 +234,7 @@ local function collectControllers()
     return list
 end
 
--- ---------- UI ----------
+-- ---------- UI：主面板 ----------
 local sg = Instance.new("ScreenGui")
 sg.Name = "BoatBindUI"
 sg.ResetOnSpawn = false
@@ -203,7 +279,7 @@ title.TextXAlignment = Enum.TextXAlignment.Left
 title.Text = "自定义按键绑定 · 手机版"
 title.Parent = panel
 
--- ---------- 拖动（按住标题栏拖动，手机/电脑都行） ----------
+-- 拖动面板（按住标题栏）
 do
     local dragging = false
     local dragStart, startPos = nil, nil
@@ -283,11 +359,11 @@ local function mkList(y, h)
     return f
 end
 
-local bindLabel = mkLabel(92, "① 选要绑定的方块（带绑定槽的）")
+mkLabel(92, "① 选要绑定的方块（带绑定槽的）")
 local bindList = mkList(114, 110)
-local ctrlLabel = mkLabel(230, "② 选控制器（座位 / 开关 / 按钮）")
+mkLabel(230, "② 选控制器（座位 / 开关 / 按钮）")
 local ctrlList = mkList(252, 110)
-local keyLabel = mkLabel(368, "③ 选按键（点击选择）")
+mkLabel(368, "③ 选按键（点击选择）")
 
 local keyFrame = Instance.new("ScrollingFrame")
 keyFrame.Size = UDim2.new(1, -32, 0, 84)
@@ -392,7 +468,6 @@ local function refreshKeyColors()
     end
 end
 
--- 按键按钮
 do
     for i, keyName in ipairs(KEY_LIST) do
         local b = Instance.new("TextButton")
@@ -412,28 +487,129 @@ do
     end
 end
 
--- ---------- ④ 自定义快捷按钮 ----------
-local quickLabel = mkLabel(478, "④ 自定义快捷按钮（选好按键后点「添加按钮」）")
+-- ---------- ④ 屏幕悬浮圆形按钮 ----------
+local deleteMode = false
+loadCustom()
 
-local quickRow = Instance.new("ScrollingFrame")
-quickRow.Size = UDim2.new(1, -32, 0, 56)
-quickRow.Position = UDim2.new(0, 16, 0, 500)
-quickRow.BackgroundColor3 = Color3.fromRGB(16, 18, 20)
-quickRow.BorderSizePixel = 0
-quickRow.ScrollBarThickness = 4
-quickRow.CanvasSize = UDim2.new(0, 0, 0, 0)
-quickRow.Parent = panel
+local floatHolder = Instance.new("Frame")
+floatHolder.Name = "FloatButtons"
+floatHolder.Size = UDim2.fromOffset(0, 0)
+floatHolder.Position = UDim2.new(floatX, floatOffX, floatY, floatOffY)
+floatHolder.BackgroundTransparency = 1
+floatHolder.Visible = true
+floatHolder.Parent = sg
+
+-- 拖动手柄（小圆点，按住它移动整组按钮）
+local handle = Instance.new("TextButton")
+handle.Name = "FloatHandle"
+handle.Size = UDim2.fromOffset(28, 28)
+handle.Position = UDim2.new(0, -14, 0, 0)
+handle.Text = "≡"
+handle.TextColor3 = Color3.new(1, 1, 1)
+handle.TextSize = 16
+handle.Font = Enum.Font.GothamBold
+handle.BackgroundColor3 = Color3.fromRGB(60, 66, 72)
+handle.BorderSizePixel = 0
+handle.Parent = floatHolder
 do
-    local l = Instance.new("UIListLayout")
-    l.FillDirection = Enum.FillDirection.Horizontal
-    l.Padding = UDim.new(0, 4)
-    l.SortOrder = Enum.SortOrder.LayoutOrder
-    l.Parent = quickRow
+    local hc = Instance.new("UICorner")
+    hc.CornerRadius = UDim.new(1, 0)
+    hc.Parent = handle
 end
+
+do
+    local dragging = false
+    local dragStart, startPos = nil, nil
+    local function isPress(input)
+        local t = input.UserInputType
+        return t == Enum.UserInputType.MouseButton1 or t == Enum.UserInputType.Touch
+    end
+    handle.InputBegan:Connect(function(input)
+        if isPress(input) then
+            dragging = true
+            dragStart = input.Position
+            startPos = floatHolder.Position
+        end
+    end)
+    connections[#connections + 1] = UserInputService.InputEnded:Connect(function(input)
+        if isPress(input) then dragging = false end
+    end)
+    connections[#connections + 1] = UserInputService.InputChanged:Connect(function(input)
+        if not dragging then return end
+        local t = input.UserInputType
+        if t ~= Enum.UserInputType.MouseMovement and t ~= Enum.UserInputType.Touch then return end
+        local scale = (uiScale.Scale and uiScale.Scale > 0) and uiScale.Scale or 1
+        local dx = (input.Position.X - dragStart.X) / scale
+        local dy = (input.Position.Y - dragStart.Y) / scale
+        local np = UDim2.new(startPos.X.Scale, startPos.X.Offset + dx,
+            startPos.Y.Scale, startPos.Y.Offset + dy)
+        floatHolder.Position = np
+        floatX, floatY = np.X.Scale, np.Y.Scale
+        floatOffX, floatOffY = np.X.Offset, np.Y.Offset
+    end)
+end
+
+local floatBtns = {}
+
+local function renderFloats()
+    -- 多余的按钮销毁
+    for i = #floatBtns, #customBtns + 1, -1 do
+        if floatBtns[i] then floatBtns[i]:Destroy() end
+        floatBtns[i] = nil
+    end
+    for i, item in ipairs(customBtns) do
+        local b = floatBtns[i]
+        if not b then
+            b = Instance.new("TextButton")
+            b.Font = Enum.Font.GothamBold
+            b.TextColor3 = Color3.new(1, 1, 1)
+            b.BorderSizePixel = 0
+            b.Parent = floatHolder
+            do
+                local cor = Instance.new("UICorner")
+                cor.CornerRadius = UDim.new(1, 0)
+                cor.Parent = b
+                local st = Instance.new("UIStroke")
+                st.Color = Color3.fromRGB(255, 255, 255)
+                st.Transparency = 0.72
+                st.Thickness = 2
+                st.Parent = b
+            end
+            floatBtns[i] = b
+            local idx = i
+            b.MouseButton1Click:Connect(function()
+                if deleteMode then
+                    local real = nil
+                    for j, it in ipairs(customBtns) do if it == item then real = j end end
+                    if real then
+                        table.remove(customBtns, real)
+                        saveCustom()
+                        renderFloats()
+                        setStatus("已删除悬浮按钮：" .. tostring(item.name), true)
+                    end
+                else
+                    if pressKey(item.key) then
+                        setStatus("已按键 [" .. tostring(item.key) .. "]（" .. tostring(item.name) .. "）", true)
+                    else
+                        setStatus("模拟按键失败：执行器不支持 VirtualInputManager", false)
+                    end
+                end
+            end)
+        end
+        b.Size = UDim2.fromOffset(BTN_SIZE, BTN_SIZE)
+        b.Position = UDim2.new(0, 0, 0, 34 + (i - 1) * (BTN_SIZE + 8))
+        b.TextSize = math.max(9, math.floor(BTN_SIZE * 0.26))
+        b.Text = tostring(item.name)
+        b.BackgroundColor3 = deleteMode and Color3.fromRGB(150, 60, 60) or Color3.fromRGB(46, 140, 80)
+    end
+end
+
+-- 面板里的 ④ 管理区
+mkLabel(478, "④ 屏幕悬浮按钮（添加后在游戏界面上点）")
 
 local nameInput = Instance.new("TextBox")
 nameInput.Size = UDim2.new(0.42, -12, 0, 36)
-nameInput.Position = UDim2.new(0, 16, 0, 564)
+nameInput.Position = UDim2.new(0, 16, 0, 500)
 nameInput.PlaceholderText = "按钮名字（可空）"
 nameInput.Text = ""
 nameInput.TextColor3 = Color3.new(1, 1, 1)
@@ -446,7 +622,7 @@ nameInput.Parent = panel
 
 local addBtn = Instance.new("TextButton")
 addBtn.Size = UDim2.new(0.29, -12, 0, 36)
-addBtn.Position = UDim2.new(0.42, 0, 0, 564)
+addBtn.Position = UDim2.new(0.42, 0, 0, 500)
 addBtn.Text = "添加按钮"
 addBtn.TextColor3 = Color3.new(1, 1, 1)
 addBtn.TextSize = 14
@@ -457,7 +633,7 @@ addBtn.Parent = panel
 
 local delModeBtn = Instance.new("TextButton")
 delModeBtn.Size = UDim2.new(0.29, -12, 0, 36)
-delModeBtn.Position = UDim2.new(0.71, 0, 0, 564)
+delModeBtn.Position = UDim2.new(0.71, 0, 0, 500)
 delModeBtn.Text = "删除按钮"
 delModeBtn.TextColor3 = Color3.fromRGB(235, 160, 120)
 delModeBtn.TextSize = 14
@@ -466,43 +642,62 @@ delModeBtn.BackgroundColor3 = Color3.fromRGB(16, 18, 20)
 delModeBtn.BorderSizePixel = 0
 delModeBtn.Parent = panel
 
-local deleteMode = false
-loadCustom()
+mkLabel(546, "⑤ 悬浮按钮大小 / 显示")
 
-local function renderQuick()
-    for _, c in ipairs(quickRow:GetChildren()) do
-        if c:IsA("TextButton") then c:Destroy() end
-    end
-    for i, item in ipairs(customBtns) do
-        local b = Instance.new("TextButton")
-        b.Size = UDim2.fromOffset(84, 48)
-        b.Text = tostring(item.name) .. "\n[" .. tostring(item.key) .. "]"
-        b.TextColor3 = Color3.fromRGB(235, 235, 235)
-        b.TextSize = 13
-        b.Font = Enum.Font.GothamBold
-        b.BackgroundColor3 = deleteMode and Color3.fromRGB(150, 60, 60) or Color3.fromRGB(34, 38, 43)
-        b.BorderSizePixel = 0
-        b.LayoutOrder = i
-        b.Parent = quickRow
-        local idx = i
-        b.MouseButton1Click:Connect(function()
-            if deleteMode then
-                table.remove(customBtns, idx)
-                saveCustom()
-                renderQuick()
-                setStatus("已删除按钮：" .. tostring(item.name), true)
-            else
-                local okk = pressKey(item.key)
-                if okk then
-                    setStatus("已按键 [" .. tostring(item.key) .. "]（按钮：" .. tostring(item.name) .. "）", true)
-                else
-                    setStatus("模拟按键失败：执行器不支持 VirtualInputManager", false)
-                end
-            end
-        end)
-    end
-    quickRow.CanvasSize = UDim2.new(0, math.max(#customBtns * 88, 0), 0, 0)
+local function sizeBtn(x, w, txt, bg)
+    local b = Instance.new("TextButton")
+    b.Size = UDim2.new(0, w, 0, 36)
+    b.Position = UDim2.new(0, x, 0, 568)
+    b.Text = txt
+    b.TextColor3 = Color3.new(1, 1, 1)
+    b.TextSize = 14
+    b.Font = Enum.Font.GothamBold
+    b.BackgroundColor3 = bg
+    b.BorderSizePixel = 0
+    b.Parent = panel
+    return b
 end
+
+local sizeLabel = Instance.new("TextLabel")
+sizeLabel.Size = UDim2.fromOffset(64, 36)
+sizeLabel.Position = UDim2.new(0, 82, 0, 568)
+sizeLabel.BackgroundColor3 = Color3.fromRGB(16, 18, 20)
+sizeLabel.TextColor3 = Color3.fromRGB(120, 200, 120)
+sizeLabel.TextSize = 15
+sizeLabel.Font = Enum.Font.GothamBold
+sizeLabel.Text = tostring(BTN_SIZE)
+sizeLabel.Parent = panel
+
+local minusBtn = sizeBtn(16, 64, "-", Color3.fromRGB(50, 54, 60))
+local plusBtn = sizeBtn(150, 64, "+", Color3.fromRGB(50, 54, 60))
+local resetBtn = sizeBtn(220, 74, "归位", Color3.fromRGB(50, 54, 60))
+local hideBtn = sizeBtn(300, 84, "隐藏", Color3.fromRGB(50, 54, 60))
+
+local function applySize()
+    sizeLabel.Text = tostring(BTN_SIZE)
+    renderFloats()
+    saveCustom()
+end
+
+minusBtn.MouseButton1Click:Connect(function()
+    BTN_SIZE = math.max(34, BTN_SIZE - 8)
+    applySize()
+end)
+plusBtn.MouseButton1Click:Connect(function()
+    BTN_SIZE = math.min(110, BTN_SIZE + 8)
+    applySize()
+end)
+resetBtn.MouseButton1Click:Connect(function()
+    floatX, floatY, floatOffX, floatOffY = 0.94, 0.38, 0, 0
+    floatHolder.Position = UDim2.new(floatX, floatOffX, floatY, floatOffY)
+    saveCustom()
+    setStatus("悬浮按钮已归位（屏幕右侧）", true)
+end)
+hideBtn.MouseButton1Click:Connect(function()
+    floatHolder.Visible = not floatHolder.Visible
+    hideBtn.Text = floatHolder.Visible and "隐藏" or "显示"
+    setStatus(floatHolder.Visible and "悬浮按钮已显示" or "悬浮按钮已隐藏", true)
+end)
 
 addBtn.MouseButton1Click:Connect(function()
     if not selKey then
@@ -512,8 +707,8 @@ addBtn.MouseButton1Click:Connect(function()
     local name = nameInput.Text ~= "" and nameInput.Text or selKey
     table.insert(customBtns, { name = name, key = selKey })
     saveCustom()
-    renderQuick()
-    setStatus("已添加按钮「" .. name .. "」[" .. selKey .. "]，点它就等于按这个键", true)
+    renderFloats()
+    setStatus("已添加悬浮按钮「" .. name .. "」[" .. selKey .. "]", true)
     nameInput.Text = ""
 end)
 
@@ -522,9 +717,9 @@ delModeBtn.MouseButton1Click:Connect(function()
     delModeBtn.Text = deleteMode and "完成删除" or "删除按钮"
     delModeBtn.BackgroundColor3 = deleteMode and Color3.fromRGB(150, 60, 60) or Color3.fromRGB(16, 18, 20)
     delModeBtn.TextColor3 = deleteMode and Color3.new(1, 1, 1) or Color3.fromRGB(235, 160, 120)
-    renderQuick()
+    renderFloats()
     if deleteMode then
-        setStatus("删除模式：点红色的按钮就删掉它，删完点「完成删除」", false)
+        setStatus("删除模式：点屏幕上红色的悬浮按钮就删掉它", false)
     end
 end)
 
@@ -552,12 +747,10 @@ local function keyNumber(name)
     local ok, num = pcall(function()
         local kc = Enum.KeyCode[name]
         if not kc then return nil end
-        -- Roblox 枚举项的数字值是 .Value（老执行器兼容 .Number）
         if kc.Value ~= nil then return kc.Value end
         return kc.Number
     end)
     if ok and num then return num end
-    -- 兜底：内置键码表（与 PC 端 KeyCode 一致）
     local FALLBACK = { Q = 81, W = 87, E = 69, R = 82, T = 84, F = 70, G = 71,
         Z = 90, X = 88, C = 67, V = 86, B = 66,
         One = 49, Two = 50, Three = 51, Four = 52, Five = 53,
@@ -569,35 +762,54 @@ local function doBind(unbind)
     if not selBind then setStatus("请先在 ① 里选一个方块", false) return end
     if not selCtrl then setStatus("请先在 ② 里选一个控制器（座位等）", false) return end
     if not unbind and not selKey then setStatus("请先在 ③ 里选一个按键", false) return end
-    local tool = ensureTool()
-    local rf = getRF(tool)
-    if not rf then
-        setStatus("绑定工具的 RF 不存在，无法绑定（服务器可能没发工具）", false)
-        return
-    end
+
     local num = unbind and -1 or keyNumber(selKey)
     if not unbind and not num then
         setStatus("按键 " .. tostring(selKey) .. " 取不到键码", false)
         return
     end
-    local ok = pcall(function()
-        rf:InvokeServer({ selBind.value }, selCtrl, num, unbind)
-    end)
-    if ok then
+
+    -- 收集所有可能的 RF：缓存的 + 现场扫描的（背包、手上、游戏文件）
+    local rfs = {}
+    local cached = ensureRF()
+    if cached then rfs[1] = cached end
+    for _, rf in ipairs(collectRFs()) do
+        local dup = false
+        for _, x in ipairs(rfs) do if x == rf then dup = true end end
+        if not dup then rfs[#rfs + 1] = rf end
+    end
+    if #rfs == 0 then
+        setStatus("没找到绑定工具的 RF（先点一次重新扫描）", false)
+        return
+    end
+
+    local okDone = false
+    for _, rf in ipairs(rfs) do
+        local ok = pcall(function()
+            rf:InvokeServer({ selBind.value }, selCtrl, num, unbind)
+        end)
+        if ok then
+            okDone = true
+            cachedRF = rf
+            break
+        end
+    end
+
+    if okDone then
         selBind.value.Value = num
         if unbind then
             setStatus("已解绑：" .. selBind.block.Name .. " [" .. selBind.value.Name .. "]", true)
         else
-            setStatus("已绑定：" .. selBind.block.Name .. " [" .. selBind.value.Name .. "] → " .. selKey .. " 键（控制器：" .. selCtrl.Name .. "）", true)
+            setStatus("已绑定：" .. selBind.block.Name .. " → " .. selKey .. " 键（控制器：" .. selCtrl.Name .. "）", true)
         end
     else
-        setStatus("绑定请求发送失败，请重试", false)
+        setStatus("绑定请求发送失败：所有 RF 都调不通，换个工具再试", false)
     end
 end
 
 bindBtn.MouseButton1Click:Connect(function() doBind(false) end)
 unbindBtn.MouseButton1Click:Connect(function() doBind(true) end)
-scanBtn.MouseButton1Click:Connect(scan)
+scanBtn.MouseButton1Click:Connect(function() cachedRF, cachedTool = nil, nil; scan() end)
 
 local function stop()
     if stopped then return end
@@ -612,14 +824,11 @@ connections[#connections + 1] = RunService.RenderStepped:Connect(function()
     pcall(updateScale)
 end)
 
--- 启动：召唤工具 + 首次扫描
+-- 启动
 task.spawn(function()
-    local tool, msg = ensureTool()
-    if tool and not getRF(tool) then
-        msg = msg .. "（工具里没有 RF）"
-    end
-    setStatus(tostring(msg), tool ~= nil)
+    local rf = ensureRF()
+    setStatus(rf and "绑定接口已就绪，可以开始绑定" or "警告：没找到绑定工具的 RF，先点重新扫描", rf ~= nil)
     task.wait(0.3)
     scan()
-    renderQuick()
+    renderFloats()
 end)
